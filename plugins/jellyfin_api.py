@@ -29,6 +29,11 @@ class JellyfinAPI(ListScraper):
             "Recursive": "true",
             "fields": ["ProviderIds", "ProductionYear"]
         }
+
+        # Add default includeItemTypes if not specified in the list_id configuration
+        if "IncludeItemTypes" not in list_id and "includeItemTypes" not in list_id:
+            params["IncludeItemTypes"] = ["Movie", "Series"]
+
         params = {**params, **list_id}
 
         res = requests.get(f'{config["server_url"]}/Users/{config["user_id"]}/Items',headers={"X-Emby-Token": config["api_key"]}, params=params)
@@ -39,7 +44,8 @@ class JellyfinAPI(ListScraper):
                 "title": item["Name"],
                 "release_year": item.get("ProductionYear", None),
                 "media_type": item["Type"],
-                "imdb_id": item["ProviderIds"].get("Imdb", None)
+                "imdb_id": item["ProviderIds"].get("Imdb", None),
+                "jellyfin_id": item["Id"]  # Add the Jellyfin ID directly
             })
 
         return {
