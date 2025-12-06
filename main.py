@@ -92,12 +92,20 @@ def main(config):
 
                 # Add items to the collection
                 for item in list_info['items']:
-                    matched = jf_client.add_item_to_collection(
-                        collection_id,
-                        item,
-                        year_filter=config["plugins"][plugin_name].get("year_filter", True),
-                        jellyfin_query_parameters=config["jellyfin"].get("query_parameters", {})
-                    )
+                    # If this is a Jellyfin API result with direct Jellyfin IDs, use the direct method
+                    if plugin_name == "jellyfin_api" and "jellyfin_id" in item:
+                        matched = jf_client.add_item_to_collection_by_id(
+                            collection_id,
+                            item['jellyfin_id'],
+                            item['title']
+                        )
+                    else:
+                        matched = jf_client.add_item_to_collection(
+                            collection_id,
+                            item,
+                            year_filter=config["plugins"][plugin_name].get("year_filter", True),
+                            jellyfin_query_parameters=config["jellyfin"].get("query_parameters", {})
+                        )
                     if not matched and js_client is not None:
                         js_client.make_request(item)
 

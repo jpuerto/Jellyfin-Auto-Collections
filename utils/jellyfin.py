@@ -25,6 +25,9 @@ class JellyfinClient:
         self.api_key = api_key
         self.user_id = user_id
 
+        # Cache for storing complete media type lists
+        self.media_cache = {}
+
         # Check if server is reachable
         try:
             requests.get(self.server_url)
@@ -146,44 +149,58 @@ class JellyfinClient:
     def add_item_to_collection(self, collection_id: str, item, year_filter: bool = True, jellyfin_query_parameters={}):
         '''Adds an item to a collection based on item name and release year'''
 
-        item["media_type"] = self.imdb_to_jellyfin_type_map.get(item["media_type"], item["media_type"])
+        # Convert media type using the mapping
+        media_types = item["media_type"]
+        if isinstance(media_types, str):
+            media_types = self.imdb_to_jellyfin_type_map.get(media_types, [media_types])
+        elif not isinstance(media_types, list):
+            media_types = [media_types]
 
-        params = {
-            "enableTotalRecordCount": "false",
-            "enableImages": "false",
-            "Recursive": "true",
-            "IncludeItemTypes": item["media_type"],
-            "searchTerm": item["title"],
-            "fields": ["ProviderIds", "ProductionYear"]
-        }
+        # Get cached media list for this type, or fetch and cache it
+        media_list = self._get_cached_media_list(media_types, jellyfin_query_parameters)
 
-        params = {**params, **jellyfin_query_parameters}
-
-        res = requests.get(f'{self.server_url}/Users/{self.user_id}/Items',headers={"X-Emby-Token": self.api_key}, params=params)
+        # Log the size of the media list for debugging
+        logger.debug(f"Media list size for types {media_types}: {len(media_list)} items")
 
         # Check if there's an exact imdb_id match first
-        match = None
+        matches = []
         if "imdb_id" in item:
-            for result in res.json()["Items"]:
+            for result in media_list:
                 if result["ProviderIds"].get("Imdb", None) == item["imdb_id"]:
-                    match = result
-                    break
+                    matches.append(result)
+
+        logger.debug(f"Found {len(matches)} items matching IMDB ID {item.get('imdb_id', 'N/A')} for {item['title']}")
+
+        # If multiple matches found by IMDB ID, disambiguate with year
+        if len(matches) > 1:
+            if year_filter and "release_year" in item:
+                # Filter by year
+                year_matches = [match for match in matches if str(match.get("ProductionYear", None)) == str(item["release_year"])]
+                if len(year_matches) > 0:
+                    matches = year_matches
+            # If still multiple matches or year filter disabled, just take the first one
+            match = matches[0] if matches else None
+        elif len(matches) == 1:
+            match = matches[0]
         else:
-            # Check if there's a year match
-            if match is None and year_filter:
-                for result in res.json()["Items"]:
-                    if str(result.get("ProductionYear", None)) == str(item["release_year"]):
+            # No IMDB ID match found, try to match by title as a fallback
+            match = None
+            for result in media_list:
+                if result.get("Name", "").lower().strip() == item["title"].lower().strip():
+                    if not year_filter or str(result.get("ProductionYear", None)) == str(item.get("release_year")):
                         match = result
                         break
 
-            # Otherwise, just take the first result
-            if match is None and len(res.json()["Items"]) == 1:
-                match = res.json()["Items"][0]
+            # Add extra logging to help troubleshoot
+            if match is None:
+                # Log all media items for debugging
+                logger.debug(f"Titles in Jellyfin for {item['title']}: {[result.get('Name', '') + ' (' + str(result.get('ProductionYear', 'N/A')) + ')' for result in media_list[:5]]}") # log first 5 items
+                logger.debug(f"Looking for: '{item['title']}' with year '{item.get('release_year')}'")
 
         if match is None:
             logger.warning(f"Item {item['title']} ({item.get('release_year','N/A')}) {item.get('imdb_id','')} not found in jellyfin")
             logger.debug(f"List Candidate: {item}")
-            logger.debug(f"JF Search: {res.json()['Items']}")
+            logger.debug(f"JF Search: {media_list if media_list else 'No items in media list'}")
             return False
         else:
             try:
@@ -199,6 +216,19 @@ class JellyfinClient:
 
 
 
+    def add_item_to_collection_by_id(self, collection_id: str, item_jellyfin_id: str, title: str = None):
+        '''Adds an item to a collection directly by Jellyfin item ID'''
+        try:
+            requests.post(f'{self.server_url}/Collections/{collection_id}/Items?ids={item_jellyfin_id}',
+                         headers={"X-Emby-Token": self.api_key})
+            item_name = f"{title} (ID:{item_jellyfin_id})" if title else f"ID:{item_jellyfin_id}"
+            logger.info(f"Added item {item_name} to collection {collection_id}")
+            return True
+        except Exception as e:
+            logger.error(f"Error adding item {item_name} to collection - {str(e)}")
+            return False
+
+
     def clear_collection(self, collection_id: str):
         '''Clears a collection by removing all items from it'''
         res = requests.get(f'{self.server_url}/Users/{self.user_id}/Items',headers={"X-Emby-Token": self.api_key}, params={"Recursive": "true", "parentId": collection_id})
@@ -210,3 +240,47 @@ class JellyfinClient:
              requests.delete(f'{self.server_url}/Collections/{collection_id}/Items',headers={"X-Emby-Token": self.api_key}, params={"ids": ",".join(ids)})
 
         logger.info(f"Cleared collection {collection_id}")
+
+    def _get_cached_media_list(self, media_types, jellyfin_query_parameters={}):
+        '''Get cached list of media items for specific types, or fetch from Jellyfin if not cached'''
+        # Create a combined cache key for the specific combination of media types and query parameters for the final result
+        combined_cache_key = (tuple(media_types), tuple(sorted(jellyfin_query_parameters.items())))
+
+        # If we already have this combination cached, return it
+        if combined_cache_key in self.media_cache:
+            return self.media_cache[combined_cache_key]
+
+        # Otherwise, fetch each media type separately and combine
+        all_items = []
+
+        for media_type in media_types:
+            # Create a cache key for each individual media type with the same query parameters
+            single_type_cache_key = (media_type, tuple(sorted(jellyfin_query_parameters.items())))
+
+            # Check if this media type is already cached
+            if single_type_cache_key not in self.media_cache:
+                # Fetch all items of this specific media type from Jellyfin (with and without IMDB IDs)
+                params = {
+                    "enableTotalRecordCount": "false",
+                    "enableImages": "false",
+                    "Recursive": "true",
+                    "IncludeItemTypes": media_type,
+                    "fields": ["ProviderIds", "ProductionYear", "Name"]
+                }
+
+                params = {**params, **jellyfin_query_parameters}
+
+                res = requests.get(f'{self.server_url}/Users/{self.user_id}/Items',
+                                  headers={"X-Emby-Token": self.api_key}, params=params)
+
+                self.media_cache[single_type_cache_key] = res.json()["Items"]
+                logger.info(f"Fetched and cached {len(self.media_cache[single_type_cache_key])} items for media type: {media_type}")
+
+            # Add the items of this type to our combined list
+            all_items.extend(self.media_cache[single_type_cache_key])
+
+        # Cache the combined result to avoid recomputation
+        self.media_cache[combined_cache_key] = all_items
+        logger.info(f"Combined {len(all_items)} items from media types: {media_types}")
+
+        return self.media_cache[combined_cache_key]
